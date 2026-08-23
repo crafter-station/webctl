@@ -69,6 +69,57 @@ pub mod exit {
     /// Something outside the caller's control failed: a network error, a
     /// filesystem error, a target that did not answer. Retrying may work.
     pub const SYSTEM_ERROR: i32 = 2;
+    /// EX_USAGE from sysexits: the invocation itself was malformed, typically a
+    /// required parameter that was not supplied. Distinct from `USER_ERROR`
+    /// because the caller can fix it by adding an argument, without changing
+    /// which command it asked for.
+    pub const EX_USAGE: i32 = 64;
+    /// The command named does not exist. The shell convention for "command not
+    /// found", reused here so a caller can tell a typo in the command from a
+    /// mistake in its arguments.
+    pub const UNKNOWN_COMMAND: i32 = 127;
+}
+
+/// A failure that already knows which exit code it deserves.
+///
+/// `exit_code_for` infers a code from the shape of the error chain, which is
+/// the right default but cannot express the sysexits distinctions: "no such
+/// command" and "missing a parameter" are both plain `anyhow` errors with no
+/// `io::Error` underneath, so inference collapses them both to `USER_ERROR`.
+/// Attaching the code at the point that knows it keeps that decision next to
+/// the evidence for it. The emitted TypeScript CLI returns 127 and 64 for the
+/// same two cases, so a caller that learned the taxonomy from one interface
+/// reads the other correctly.
+#[derive(Debug)]
+pub struct CodedError {
+    pub code: i32,
+    pub message: String,
+}
+
+impl std::fmt::Display for CodedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for CodedError {}
+
+impl CodedError {
+    /// The named command is not in the surface.
+    pub fn unknown_command(message: impl Into<String>) -> anyhow::Error {
+        anyhow::Error::new(Self {
+            code: exit::UNKNOWN_COMMAND,
+            message: message.into(),
+        })
+    }
+
+    /// The command exists but was invoked wrongly.
+    pub fn usage(message: impl Into<String>) -> anyhow::Error {
+        anyhow::Error::new(Self {
+            code: exit::EX_USAGE,
+            message: message.into(),
+        })
+    }
 }
 
 /// Classify a failure into one of the exit codes above.
@@ -79,6 +130,14 @@ pub mod exit {
 /// not. Transport failures reach here wrapped as `io::Error`, so this covers
 /// an unreachable host without taking a dependency on the HTTP client.
 pub fn exit_code_for(error: &anyhow::Error) -> i32 {
+    // An explicitly coded error wins over inference. It is checked first
+    // because a `CodedError` wrapped in `.context()` still carries a decision
+    // that was made with more information than this function has.
+    for cause in error.chain() {
+        if let Some(coded) = cause.downcast_ref::<CodedError>() {
+            return coded.code;
+        }
+    }
     for cause in error.chain() {
         if cause.downcast_ref::<std::io::Error>().is_some() {
             return exit::SYSTEM_ERROR;
@@ -115,5 +174,37 @@ mod tests {
         // retry behavior at the call site.
         assert_ne!(exit::OK, exit::USER_ERROR);
         assert_ne!(exit::USER_ERROR, exit::SYSTEM_ERROR);
+    }
+
+    #[test]
+    fn an_unknown_command_is_127_not_a_generic_user_error() {
+        let err = CodedError::unknown_command("unknown command 'nope'");
+        assert_eq!(exit_code_for(&err), exit::UNKNOWN_COMMAND);
+        assert_ne!(exit_code_for(&err), exit::USER_ERROR);
+    }
+
+    #[test]
+    fn a_missing_parameter_is_ex_usage() {
+        let err = CodedError::usage("missing required parameter: id");
+        assert_eq!(exit_code_for(&err), exit::EX_USAGE);
+    }
+
+    #[test]
+    fn a_coded_error_survives_being_wrapped_in_context() {
+        // Callers add context as an error travels up. If wrapping erased the
+        // code, the taxonomy would hold only for errors returned from the exact
+        // frame that built them, which is not how these are propagated.
+        let err = CodedError::unknown_command("unknown command 'nope'")
+            .context("running operation for site 'x'");
+        assert_eq!(exit_code_for(&err), exit::UNKNOWN_COMMAND);
+    }
+
+    #[test]
+    fn the_sysexits_codes_match_the_emitted_typescript_cli() {
+        // The shim forwards these from `surfacer exec`, and the ts-cli returns
+        // them directly. Both interfaces describe the same surface, so a caller
+        // must not have to learn which one it is talking to.
+        assert_eq!(exit::UNKNOWN_COMMAND, 127);
+        assert_eq!(exit::EX_USAGE, 64);
     }
 }

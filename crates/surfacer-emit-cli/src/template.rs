@@ -1,3 +1,19 @@
+/// The shim is a forwarder, and everything it does not do is deliberate.
+///
+/// It knows one fact about the world: its site name. It has no IR, no registry
+/// path, and no parser. `schema` and the 127/64 exit codes are therefore
+/// delegated to `surfacer exec` rather than implemented here, because both
+/// answers require reading the descriptor. Implementing them locally would mean
+/// the shim resolving `~/.surfacer/sites/<site>/ir.json` and re-deriving the
+/// operation list, which is a second implementation of `exec` that can disagree
+/// with the first. The existing test `authed_shim_shells_to_exec_and_bakes_no_auth`
+/// guards the same boundary for auth, for the same reason.
+///
+/// The one thing the shim owns is the exit code when there is no code to
+/// forward. A child terminated by a signal has `code() == None`, which is a
+/// system-level failure, so it maps to 2 rather than to the 1 that means the
+/// caller asked for something invalid. Returning 1 there told an agent to stop
+/// retrying something a retry could fix.
 pub fn shim_main_rs(site_name: &str, surfacer_binary: &str) -> String {
     format!(
         "fn main() {{
@@ -8,7 +24,7 @@ pub fn shim_main_rs(site_name: &str, surfacer_binary: &str) -> String {
         .args(&args)
         .status()
         .expect(\"failed to execute surfacer\");
-    std::process::exit(status.code().unwrap_or(1));
+    std::process::exit(status.code().unwrap_or(2));
 }}
 ",
     )
