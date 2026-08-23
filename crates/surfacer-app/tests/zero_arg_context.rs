@@ -184,3 +184,27 @@ fn help_describes_every_command() {
         );
     }
 }
+
+/// A drift report that cannot name the version that produced it is not a
+/// report anyone can act on: the first question about any surfacer output is
+/// which binary emitted it. `--version` is also the one flag every install
+/// script and bug template calls before anything else.
+#[test]
+fn the_binary_reports_its_own_version() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_surfacer"))
+        .arg("--version")
+        .output()
+        .expect("surfacer binary runs");
+
+    assert!(
+        output.status.success(),
+        "--version must succeed, got {:?}",
+        output.status.code()
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(env!("CARGO_PKG_VERSION")),
+        "--version must print the crate version, got: {stdout}"
+    );
+}

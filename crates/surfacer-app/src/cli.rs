@@ -97,6 +97,7 @@ const GETTING_STARTED: &str = "Getting started:\n  surfacer skills get core     
 #[derive(Debug, Parser)]
 #[command(
     name = "surfacer",
+    version,
     about = "Generate the interface instead of writing it",
     before_help = GETTING_STARTED,
     after_help = "Learn more:\n  https://github.com/crafter-station/surfacer"
