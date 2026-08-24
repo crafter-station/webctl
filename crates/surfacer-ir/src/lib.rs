@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod ax;
 pub mod descriptor;
+pub mod diff;
 pub mod extractor;
 pub mod http;
 pub mod lint;
@@ -11,6 +12,7 @@ pub mod registry;
 pub use auth::*;
 pub use ax::*;
 pub use descriptor::*;
+pub use diff::*;
 pub use extractor::*;
 pub use http::*;
 pub use lint::*;

@@ -126,6 +126,8 @@ pub enum Commands {
     Auth(AuthArgs),
     /// Compare an installed site against its IR to detect drift.
     Check(CheckArgs),
+    /// Compare two IRs and report what changed for a caller.
+    Diff(DiffArgs),
     /// Open an interactive session against installed sites.
     Shell,
     /// Read the manual that ships inside this binary.
@@ -159,6 +161,24 @@ pub struct SkillsGetArgs {
     /// Which document to print. Defaults to the only one that exists today.
     #[arg(default_value = "core")]
     pub name: String,
+}
+
+/// Two descriptors to compare.
+///
+/// Both are paths rather than a site name plus a path: a diff is most useful
+/// before installing, when the question is whether the new IR is safe to
+/// regenerate from, and at that point the new one is not installed yet.
+#[derive(Debug, Clone, clap::Args)]
+pub struct DiffArgs {
+    /// The IR a caller was built against.
+    pub before: PathBuf,
+
+    /// The IR that would replace it.
+    pub after: PathBuf,
+
+    /// Print the result as JSON. Implied when stdout is not a terminal.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Clone, clap::Args)]
@@ -264,6 +284,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         Some(Commands::Exec(args)) => exec_command(args).await,
         Some(Commands::Auth(args)) => auth_command(args).await,
         Some(Commands::Check(args)) => check_command(args).await,
+        Some(Commands::Diff(args)) => diff_command(args),
         Some(Commands::Shell) => shell_command().await,
         Some(Commands::Skills(args)) => skills_command(args),
         Some(Commands::Schema) => schema_command(),
@@ -1407,9 +1428,24 @@ fn schema_command() -> anyhow::Result<()> {
                 "flags": ["--json"],
             },
             {
+                "name": "diff",
+                "summary": "Compare two IRs and report what changed for a caller",
+                "args": [
+                    { "name": "before", "required": true },
+                    { "name": "after", "required": true }
+                ],
+                "flags": ["--json"],
+            },
+            {
                 "name": "auth",
                 "summary": "Capture and manage a session for an authenticated site",
                 "subcommands": ["login", "status", "logout"],
+            },
+            {
+                "name": "shell",
+                "summary": "Open an interactive session against installed sites",
+                "args": [],
+                "flags": [],
             },
             {
                 "name": "skills",
@@ -2070,5 +2106,108 @@ mod zero_arg_tests {
             missing_required_params(&descriptor, op, &["user".to_string()]),
             Some(vec!["required".to_string()])
         );
+    }
+}
+
+/// Report what changed between two IRs.
+///
+/// The exit code carries the verdict so a pipeline can gate on it without
+/// parsing anything: 0 when a caller written against `before` still works, 1
+/// when something it depended on is gone or moved. That split is the whole
+/// point of the command, since regenerating over a breaking change is what
+/// silently detaches generated code from the code written against it.
+pub fn diff_command(args: DiffArgs) -> anyhow::Result<()> {
+    let before = surfacer_ir::read_ir(&args.before)
+        .with_context(|| format!("failed to read IR from {}", args.before.display()))?;
+    let after = surfacer_ir::read_ir(&args.after)
+        .with_context(|| format!("failed to read IR from {}", args.after.display()))?;
+
+    let mode = crate::output::Mode::resolve(args.json);
+    let diff = surfacer_ir::diff_ir(&before, &after);
+    let breaking = diff.is_breaking();
+
+    if mode.is_json() {
+        emit_json(&serde_json::json!({
+            "before": before.meta.ir_version,
+            "after": after.meta.ir_version,
+            "site": after.meta.site_name,
+            "breaking": breaking,
+            "added": diff.added,
+            "removed": diff.removed,
+            "changed": diff.changed,
+        }));
+    } else {
+        render_diff_human(&before, &after, &diff);
+    }
+
+    if breaking {
+        // A breaking diff is the caller's problem to resolve, not a failure of
+        // this command, so it exits 1 rather than 2. `surfacer diff || handle`
+        // reads correctly either way.
+        return Err(crate::output::CodedError::usage(
+            "the new IR removes or changes operations a caller may depend on",
+        ));
+    }
+    Ok(())
+}
+
+fn render_diff_human(
+    before: &surfacer_ir::SiteDescriptor,
+    after: &surfacer_ir::SiteDescriptor,
+    diff: &surfacer_ir::IrDiff,
+) {
+    if diff.is_empty() {
+        ok(&format!(
+            "No change for a caller: {} ({} -> {})",
+            after.meta.site_name, before.meta.ir_version, after.meta.ir_version
+        ));
+        return;
+    }
+
+    // Removals lead because they are the only change that cannot be discovered
+    // later by reading the new help text.
+    if !diff.removed.is_empty() {
+        err(&format!("{} operation(s) removed:", diff.removed.len()));
+        for command in &diff.removed {
+            cmd(&format!("- {command}"));
+        }
+        eprintln!();
+    }
+
+    if !diff.changed.is_empty() {
+        warn(&format!("{} operation(s) changed:", diff.changed.len()));
+        for op in &diff.changed {
+            cmd(&format!("~ {}", op.command));
+            for change in &op.changes {
+                eprintln!("      {}", describe_change(change));
+            }
+        }
+        eprintln!();
+    }
+
+    if !diff.added.is_empty() {
+        ok(&format!("{} operation(s) added:", diff.added.len()));
+        for command in &diff.added {
+            cmd(&format!("+ {command}"));
+        }
+        eprintln!();
+    }
+
+    if diff.is_breaking() {
+        hint("Code written against the old surface may no longer compile.");
+        hint("Review it before regenerating.");
+    } else {
+        hint("Nothing a caller depended on was removed or moved.");
+    }
+}
+
+fn describe_change(change: &surfacer_ir::SignatureChange) -> String {
+    use surfacer_ir::SignatureChange as C;
+    match change {
+        C::Method { before, after } => format!("method: {before} -> {after}"),
+        C::Path { before, after } => format!("path: {before} -> {after}"),
+        C::ParamRemoved { name } => format!("param removed: {name}"),
+        C::ParamAdded { name } => format!("param added: {name}"),
+        C::Auth { before, after } => format!("auth: {before} -> {after}"),
     }
 }

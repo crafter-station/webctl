@@ -208,3 +208,52 @@ fn the_binary_reports_its_own_version() {
         "--version must print the crate version, got: {stdout}"
     );
 }
+
+/// `--help` and `schema` describe the same binary to two different readers, so
+/// a command missing from one is a surface an agent cannot discover. `diff`
+/// shipped in help before it shipped in schema, which is exactly the drift this
+/// guards.
+#[test]
+fn schema_lists_every_command_help_lists() {
+    let bin = env!("CARGO_BIN_EXE_surfacer");
+
+    let help = String::from_utf8_lossy(
+        &std::process::Command::new(bin)
+            .arg("--help")
+            .output()
+            .expect("surfacer runs")
+            .stdout,
+    )
+    .to_string();
+
+    let schema_out = std::process::Command::new(bin)
+        .arg("schema")
+        .output()
+        .expect("surfacer runs");
+    let schema: serde_json::Value =
+        serde_json::from_slice(&schema_out.stdout).expect("schema emits JSON");
+
+    let listed: Vec<String> = schema["commands"]
+        .as_array()
+        .expect("schema carries a commands array")
+        .iter()
+        .filter_map(|c| c["name"].as_str().map(str::to_string))
+        .collect();
+
+    // `help` is clap's own entry and has nothing to introspect, so it is the
+    // one command schema is not expected to carry.
+    for command in help
+        .lines()
+        .skip_while(|l| !l.starts_with("Commands:"))
+        .skip(1)
+        .take_while(|l| !l.trim().is_empty())
+        .filter_map(|l| l.split_whitespace().next())
+        .filter(|c| *c != "help")
+    {
+        assert!(
+            listed.iter().any(|c| c == command),
+            "`{command}` is in --help but not in `schema`: an agent reading the \
+             surface as data would never find it. Listed: {listed:?}"
+        );
+    }
+}
