@@ -880,6 +880,18 @@ pub async fn emit_command(args: EmitArgs) -> anyhow::Result<std::path::PathBuf> 
         std::fs::write(&source_path, &source)
             .with_context(|| format!("failed to write {}", source_path.display()))?;
 
+        // The ts-cli module exports its surface instead of running it, so the
+        // executable half is a separate file. Emitting both is what keeps the
+        // target runnable while leaving the surface importable: a caller who
+        // builds on an operation edits neither file, and regenerating cannot
+        // destroy work that was never written here.
+        if target_label == "ts-cli" {
+            let entry = surfacer_emit_cli::emit_ts_entry(&descriptor);
+            let entry_path = out_dir.join(format!("{site}.entry.ts"));
+            std::fs::write(&entry_path, &entry)
+                .with_context(|| format!("failed to write {}", entry_path.display()))?;
+        }
+
         ok(&format!(
             "{label} written: {} ({}B) in {}",
             source_path.display(),
@@ -890,13 +902,16 @@ pub async fn emit_command(args: EmitArgs) -> anyhow::Result<std::path::PathBuf> 
 
         match target_label {
             "ts-cli" => {
+                // Both hints name the entry point, not the module: the module
+                // has no `main`, so running it does nothing.
+                let entry_display = out_dir.join(format!("{site}.entry.ts"));
                 hint("Run it directly:");
-                cmd(&format!("scriptc run {} -- --help", source_path.display()));
+                cmd(&format!("scriptc run {} -- --help", entry_display.display()));
                 eprintln!();
                 hint("Or compile a native binary (no runtime required):");
                 cmd(&format!(
                     "scriptc build {} --dynamic -o {site}",
-                    source_path.display()
+                    entry_display.display()
                 ));
             }
             "openapi" => {

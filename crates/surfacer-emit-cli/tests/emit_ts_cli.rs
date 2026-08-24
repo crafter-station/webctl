@@ -63,19 +63,67 @@ fn descriptor_with(ops: &[(&str, &str, &[(&str, &str)])]) -> SiteDescriptor {
 
 #[test]
 fn emits_a_program_scriptc_can_compile() {
-    let out = surfacer_emit_cli::emit_ts_cli(&descriptor_with(&[("list", "read", &[])]));
+    let descriptor = descriptor_with(&[("list", "read", &[])]);
+    let module = surfacer_emit_cli::emit_ts_cli(&descriptor);
+    let entry = surfacer_emit_cli::emit_ts_entry(&descriptor);
 
+    // `main` moved to the entry point when the module started exporting its
+    // surface. The constraint it existed for is unchanged, so it is asserted
+    // where the entry point now lives rather than dropped.
     assert!(
-        out.contains("async function main()"),
+        entry.contains("async function main()"),
         "scriptc rejects top-level await, so the entry point must be a function"
     );
     assert!(
-        !out.contains("\nconst code = await "),
+        !entry.contains("\nconst code = await "),
         "no top-level await may survive into the emitted program"
     );
     assert!(
-        out.contains("--dynamic"),
+        !module.contains("async function main()"),
+        "the module defines the surface and must not also run it"
+    );
+    assert!(
+        module.contains("--dynamic"),
         "the build hint must tell the user fetch needs the embedded engine"
+    );
+}
+
+/// The module is only useful to a human if its surface can be reached from
+/// another file. Before the split it exported nothing, so building on a
+/// generated operation meant editing the generated file, and the next `emit`
+/// destroyed the edit. These are the symbols that make the seam real.
+#[test]
+fn the_module_exports_the_surface_a_caller_builds_on() {
+    let out = surfacer_emit_cli::emit_ts_cli(&descriptor_with(&[("list", "read", &[])]));
+
+    for symbol in [
+        "export const OPERATIONS",
+        "export function findOperation",
+        "export async function run",
+        "export interface Operation",
+    ] {
+        assert!(out.contains(symbol), "the module must expose `{symbol}`");
+    }
+}
+
+/// The entry point carries no logic of its own, which is what makes
+/// regenerating it harmless: there is nothing in it a human would have written.
+#[test]
+fn the_entry_point_only_forwards_to_the_module() {
+    let descriptor = descriptor_with(&[("list", "read", &[])]);
+    let entry = surfacer_emit_cli::emit_ts_entry(&descriptor);
+
+    assert!(
+        entry.contains(r#"import { run } from "./example-com.ts""#),
+        "the entry point must import the surface rather than restate it"
+    );
+    assert!(
+        entry.contains("DO NOT EDIT"),
+        "both emitted files are overwritten on regeneration and must say so"
+    );
+    assert!(
+        !entry.contains("OPERATIONS"),
+        "the entry point must not carry a second copy of the surface"
     );
 }
 
