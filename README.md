@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  Generate the interface instead of writing it.
+  Compile the interface. Write the logic.
 </p>
 
 <div align="center">
@@ -20,7 +20,7 @@
 
 </div>
 
-Describe a surface once, emit CLIs, agent tools, and native binaries that stay consistent because nothing hand-wrote them.
+Describe a surface once, emit CLIs, agent tools, and native binaries that stay consistent because one emitter wrote all of them. Then build on top: the emitted module exports its surface, and `surfacer diff` tells you when a change would break what you built.
 
 ```bash
 # Start from an IR describing the surface
@@ -42,6 +42,14 @@ Software is increasingly operated by agents rather than people, and the interfac
 Those gaps are not carelessness. They are what happens when consistency depends on a person remembering, across years and contributors.
 
 surfacer removes the remembering. It takes a declarative intermediate representation of a surface and compiles interfaces from it. Every command gets the same flag handling, the same JSON output, the same help, because one emitter wrote all of them. When the surface changes, you update the IR and re-emit, instead of rewriting the client.
+
+## What it does not do
+
+It does not write your client for you, and the split is not close to even. Measured against a real hand-written CLI of 10,627 lines that talks to an undocumented government API, the declarative part -- the part an IR can describe -- was 792 lines. Under 8%. The rest was six distinct auth mechanisms, a hand-rolled XAdES signature, UBL document construction, a resumable-upload protocol, and knowledge that exists nowhere in any spec: that a month index is zero-based, that an empty array means the request was rejected rather than that no data exists, that a holiday resolves to the previous business day.
+
+None of that is generated, and pretending otherwise would set you up to discover it late. What surfacer gives you is the floor: an authenticated, typed client with consistent output, and a way to tell whether regenerating it will break the logic you wrote on top.
+
+That floor is the part nobody wants to write twice.
 
 surfacer does not map surfaces itself. That work needs judgment about terrain, about whether an official spec already exists, and about what counts as observed rather than assumed, so it belongs to the [`surface-recon`](https://github.com/crafter-station/skills/tree/main/skills/surface-recon) skill or to a person writing the descriptor by hand. Bring your own IR.
 
@@ -93,6 +101,7 @@ The IR keeps acquisition and use separate: the browser step runs once, the headl
 surfacer lint <ir-path> [--json]         Validate an IR file
 surfacer install <ir-path> [--dest]      Install a site locally
 surfacer check <site> [--json]           Detect drift against the recorded IR
+surfacer diff <before> <after> [--json]  Report what changed for a caller
 surfacer shell [site]                    Interactive REPL over installed sites
 surfacer emit cli <ir-path>              Generate a CLI shim binary
 surfacer emit ts-cli <ir-path>           Generate a self-contained TypeScript CLI
@@ -111,6 +120,26 @@ surfacer exec <site> <command>           Run a command (used by shims)
 `--out-dir` on `emit` goes before the target: `surfacer emit --out-dir ./build ts-cli ir.json`.
 
 `schema` is the entry point for an agent: it returns the commands, their arguments, and the exit codes as data instead of asking a reader to parse `--help` as prose. `skills` serves the agent-facing manual that ships inside the binary, so a caller does not need network access or a checkout to learn how the tool works.
+
+`check` and `diff` answer different questions. `check` probes a live target and asks whether the surface still looks like its IR. `diff` compares two IRs and asks what a caller would feel: which operations disappeared, which changed method or path, which lost a parameter. It exits 64 when something that used to work no longer does, so a pipeline can refuse to regenerate without parsing anything.
+
+## Building on what it emits
+
+`emit ts-cli` writes two files. `{site}.ts` is a module: it exports `OPERATIONS`, `findOperation`, `run`, and the types around them. `{site}.entry.ts` is the executable, and it does nothing but call `run`.
+
+The split is what makes regeneration safe. Your logic imports the module and lives in a file `surfacer emit` never writes, so re-emitting cannot destroy it:
+
+```ts
+// yours. surfacer never touches this file.
+import { OPERATIONS, findOperation } from "./generated/sunat.ts";
+
+const padron = findOperation("padron ruc");
+if (padron === undefined) throw new Error("the surface no longer has padron ruc");
+```
+
+Generated files are overwritten in full on every emit, so do not edit them. That is not a limitation to work around: mixing generated and hand-written code in one file is the one integration mechanism [the literature finds cannot guarantee preservation](https://arxiv.org/pdf/1509.04498), and the tools that survived contract changes -- sqlc, ent, protoc, Prisma -- all landed on the same answer instead. Import the module; do not edit it.
+
+Before regenerating, run `surfacer diff old.surfacer.json new.surfacer.json`. If it exits 64, something you built on moved.
 
 ## Installed site commands
 
@@ -211,9 +240,11 @@ An IR can also become a self-contained CLI that needs no runtime at all: not eve
 
 ```bash
 surfacer emit ts-cli ./news-ycombinator-com.surfacer.json
-scriptc build emit/ts-cli/news-ycombinator-com.ts --dynamic -o hn
+scriptc build emit/ts-cli/news-ycombinator-com.entry.ts --dynamic -o hn
 ./hn user id=Hunter17
 ```
+
+Build the entry point, not the module beside it: the module exports the surface and has no `main`.
 
 [`scriptc`](https://scriptc.dev) compiles the emitted TypeScript to a native binary. On the Hacker News descriptor, 94% of statements compile statically; `fetch` has no static lowering yet, so the network call runs in the embedded engine and `--dynamic` is required.
 
